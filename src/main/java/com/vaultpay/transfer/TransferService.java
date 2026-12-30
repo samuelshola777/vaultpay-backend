@@ -154,6 +154,9 @@ public class TransferService {
     }
 
     private void validateWallets(Wallet source, Wallet destination) {
+        if (destination.getUser().getBrowserOwnerHash() != null) {
+            throw new InvalidOperationException("This wallet cannot receive payments");
+        }
         if (source.getId().equals(destination.getId())) {
             throw new InvalidInputException("You cannot transfer to your own wallet");
         }

@@ -28,8 +28,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.security.SecureRandom;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.Base64;
 import java.util.Locale;
+import java.util.UUID;
 import io.jsonwebtoken.JwtException;
 
 @Service
@@ -38,6 +41,7 @@ import io.jsonwebtoken.JwtException;
 public class UserService {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final String BROWSER_ACCOUNT_DOMAIN = "@vaultpay.invalid";
 
     private final UserRepository userRepository;
     private final UserOtpRepository userOtpRepository;
@@ -61,6 +65,9 @@ public class UserService {
     public UserResponse register(UserCreateRequest request) {
         try {
             String email = normalizeEmail(request.email());
+            if (email.endsWith(BROWSER_ACCOUNT_DOMAIN)) {
+                throw new InvalidInputException("This email domain is reserved");
+            }
             if (userRepository.existsByEmailIgnoreCase(email)) {
                 throw new InvalidOperationException("An account already exists with this email");
             }
@@ -97,7 +104,10 @@ public class UserService {
 
     @Transactional
     public void verifyEmail(UserVerifyOtpRequest request) {
-        User user = findByEmail(request.email());
+        verifyAccount(findEmailAccount(request.email()), request.otp());
+    }
+
+    private void verifyAccount(User user, String code) {
         if (user.isEmailVerified()) {
             throw new InvalidOperationException("Email is already verified");
         }
@@ -107,7 +117,7 @@ public class UserService {
                 .orElseThrow(() -> new InvalidInputException("Verification code is invalid or expired"));
 
         if (otp.getExpiresAt().isBefore(LocalDateTime.now())
-                || !passwordEncoder.matches(request.otp(), otp.getCodeHash())) {
+                || !passwordEncoder.matches(code, otp.getCodeHash())) {
             throw new InvalidInputException("Verification code is invalid or expired");
         }
 
@@ -124,7 +134,7 @@ public class UserService {
 
     @Transactional
     public void resendVerificationOtp(String email) {
-        User user = findByEmail(email);
+        User user = findEmailAccount(email);
         if (user.isEmailVerified()) {
             throw new InvalidOperationException("Email is already verified");
         }
@@ -183,25 +193,27 @@ public class UserService {
 
     @Transactional
     public void forgotPassword(String email) {
-        User user = userRepository.findByEmailIgnoreCase(normalizeEmail(email)).orElse(null);
+        User user = userRepository.findByEmailIgnoreCase(normalizeEmail(email))
+                .filter(account -> account.getBrowserOwnerHash() == null).orElse(null);
         if (user == null) {
             return;
         }
-        userOtpRepository.deleteAllByUserAndType(user, UserOtpType.PASSWORD_RESET);
-        String code = generateOtp();
-        userOtpRepository.save(UserOtp.builder()
-                .user(user).codeHash(passwordEncoder.encode(code)).type(UserOtpType.PASSWORD_RESET)
-                .expiresAt(LocalDateTime.now().plusMinutes(otpExpirationMinutes)).used(false).build());
-        emailSenderService.sendPasswordResetOtp(user.getEmail(), user.getFirstName(), code);
+        emailSenderService.sendPasswordResetOtp(user.getEmail(), user.getFirstName(),
+                createOtp(user, UserOtpType.PASSWORD_RESET));
     }
 
     @Transactional
     public void resetPassword(UserResetPasswordRequest request) {
+        User user = userRepository.findByEmailIgnoreCase(normalizeEmail(request.email()))
+                .filter(account -> account.getBrowserOwnerHash() == null)
+                .orElseThrow(() -> new InvalidInputException("Password reset code is invalid or expired"));
+        resetAccountPassword(user, request);
+    }
+
+    private void resetAccountPassword(User user, UserResetPasswordRequest request) {
         if (!request.newPassword().equals(request.confirmPassword())) {
             throw new InvalidInputException("Password confirmation does not match");
         }
-        User user = userRepository.findByEmailIgnoreCase(normalizeEmail(request.email()))
-                .orElseThrow(() -> new InvalidInputException("Password reset code is invalid or expired"));
         UserOtp otp = userOtpRepository
                 .findFirstByUserAndTypeAndUsedFalseOrderByCreatedAtDesc(user, UserOtpType.PASSWORD_RESET)
                 .orElseThrow(() -> new InvalidInputException("Password reset code is invalid or expired"));
@@ -225,13 +237,86 @@ public class UserService {
         return mapToResponse(currentUser);
     }
 
+    @Transactional
+    public BrowserSignup registerBrowserAccount(String firstName, String lastName, String password) {
+        validateBrowserPassword(password);
+        byte[] randomBytes = new byte[32];
+        SECURE_RANDOM.nextBytes(randomBytes);
+        String owner = Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
+        User user = userRepository.save(User.builder()
+                .firstName(clean(firstName)).lastName(clean(lastName))
+                .email(UUID.randomUUID() + BROWSER_ACCOUNT_DOMAIN)
+                .password(passwordEncoder.encode(password))
+                .browserOwnerHash(passwordEncoder.encode(owner)).build());
+        String code = createVerificationOtp(user);
+        activityLogService.log(user.getId(), ActivityAction.REGISTERED, "USER", "Browser account registered");
+        return new BrowserSignup(user.getEmail(), code, owner);
+    }
+
+    @Transactional
+    public BrowserCode issueBrowserCode(String ownership, UserOtpType type) {
+        User user = browserAccount(ownership);
+        if (type == UserOtpType.EMAIL_VERIFICATION && user.isEmailVerified()) {
+            throw new InvalidOperationException("Email is already verified");
+        }
+        return new BrowserCode(user.getEmail(), createOtp(user, type));
+    }
+
+    @Transactional
+    public void verifyBrowserAccount(String ownership, UserVerifyOtpRequest request) {
+        User account = browserAccount(ownership);
+        requireMatchingEmail(account, request.email());
+        verifyAccount(account, request.otp());
+    }
+
+    @Transactional
+    public void resetBrowserPassword(String ownership, UserResetPasswordRequest request) {
+        User account = browserAccount(ownership);
+        requireMatchingEmail(account, request.email());
+        validateBrowserPassword(request.newPassword());
+        resetAccountPassword(account, request);
+    }
+
+    private void validateBrowserPassword(String password) {
+        if (password.getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw new InvalidInputException("Use a password of at most 72 UTF-8 bytes");
+        }
+    }
+
+    private User browserAccount(String ownership) {
+        if (ownership == null || !ownership.matches("[a-f0-9-]{36}@vaultpay\\.invalid:[A-Za-z0-9_-]{43}")) {
+            throw new InvalidInputException("Open this page in the browser where you signed up");
+        }
+        String[] parts = ownership.split(":", 2);
+        return userRepository.findBrowserAccountForUpdate(parts[0])
+                .filter(user -> user.getRole() == UserRole.USER)
+                .filter(user -> user.getStatus() == UserStatus.ACTIVE
+                        || user.getStatus() == UserStatus.PENDING_VERIFICATION)
+                .filter(user -> passwordEncoder.matches(parts[1], user.getBrowserOwnerHash()))
+                .orElseThrow(() -> new InvalidInputException("Open this page in the browser where you signed up"));
+    }
+
+    private void requireMatchingEmail(User account, String email) {
+        if (!account.getEmail().equals(normalizeEmail(email))) {
+            throw new InvalidInputException("This code is for a different account");
+        }
+    }
+
+    public record BrowserSignup(String email, String otp, String owner) {}
+
+    public record BrowserCode(String email, String otp) {}
+
     private String createVerificationOtp(User user) {
-        userOtpRepository.deleteAllByUserAndType(user, UserOtpType.EMAIL_VERIFICATION);
+        return createOtp(user, UserOtpType.EMAIL_VERIFICATION);
+    }
+
+    private String createOtp(User user, UserOtpType type) {
+        userOtpRepository.deleteAllByUserAndType(user, type);
         String code = generateOtp();
         UserOtp otp = UserOtp.builder()
                 .user(user)
                 .codeHash(passwordEncoder.encode(code))
-                .type(UserOtpType.EMAIL_VERIFICATION)
+                .type(type)
                 .expiresAt(LocalDateTime.now().plusMinutes(otpExpirationMinutes))
                 .used(false)
                 .build();
@@ -249,11 +334,12 @@ public class UserService {
     }
 
     private String generateOtp() {
-        return String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
+        return String.format(Locale.ROOT, "%06d", SECURE_RANDOM.nextInt(1_000_000));
     }
 
-    private User findByEmail(String email) {
+    private User findEmailAccount(String email) {
         return userRepository.findByEmailIgnoreCase(normalizeEmail(email))
+                .filter(account -> account.getBrowserOwnerHash() == null)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
     }
 

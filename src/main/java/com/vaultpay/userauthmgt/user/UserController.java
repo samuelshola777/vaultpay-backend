@@ -9,15 +9,20 @@ import com.vaultpay.userauthmgt.user.request.UserVerifyOtpRequest;
 import com.vaultpay.userauthmgt.user.request.UserRefreshTokenRequest;
 import com.vaultpay.userauthmgt.user.response.UserAuthResponse;
 import com.vaultpay.userauthmgt.user.response.UserResponse;
+import com.vaultpay.userauthmgt.userotp.UserOtpType;
 import com.vaultpay.utils.ApiResponse;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -26,7 +31,62 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class UserController {
 
+    private static final String BROWSER_OWNER = "X-VaultPay-Browser-Owner";
     private final UserService userService;
+
+    @PostMapping("/public/browser/register")
+    public ResponseEntity<ApiResponse<UserService.BrowserCode>> registerBrowser(
+            @Valid @RequestBody BrowserRegistration request
+    ) {
+        var signup = userService.registerBrowserAccount(request.firstName(), request.lastName(), request.password());
+        return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
+                .header(BROWSER_OWNER, signup.email() + ":" + signup.owner())
+                .body(new ApiResponse<>(true, "Account created",
+                        new UserService.BrowserCode(signup.email(), signup.otp())));
+    }
+
+    @PostMapping("/public/browser/resend-verification")
+    public ResponseEntity<ApiResponse<UserService.BrowserCode>> resendBrowserVerification(
+            @RequestHeader(value = BROWSER_OWNER, required = false) String owner
+    ) {
+        return browserCode(owner, UserOtpType.EMAIL_VERIFICATION);
+    }
+
+    @PostMapping("/public/browser/forgot-password")
+    public ResponseEntity<ApiResponse<UserService.BrowserCode>> forgotBrowserPassword(
+            @RequestHeader(value = BROWSER_OWNER, required = false) String owner
+    ) {
+        return browserCode(owner, UserOtpType.PASSWORD_RESET);
+    }
+
+    private ResponseEntity<ApiResponse<UserService.BrowserCode>> browserCode(String owner, UserOtpType type) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new ApiResponse<>(true, "Code generated", userService.issueBrowserCode(owner, type)));
+    }
+
+    @PostMapping("/public/browser/verify-email")
+    public ResponseEntity<ApiResponse<Void>> verifyBrowser(
+            @RequestHeader(value = BROWSER_OWNER, required = false) String owner,
+            @Valid @RequestBody UserVerifyOtpRequest request
+    ) {
+        userService.verifyBrowserAccount(owner, request);
+        return ResponseEntity.ok(new ApiResponse<>(true, "Account verified", null));
+    }
+
+    @PostMapping("/public/browser/reset-password")
+    public ResponseEntity<ApiResponse<Void>> resetBrowserPassword(
+            @RequestHeader(value = BROWSER_OWNER, required = false) String owner,
+            @Valid @RequestBody UserResetPasswordRequest request
+    ) {
+        userService.resetBrowserPassword(owner, request);
+        return ResponseEntity.ok(new ApiResponse<>(true, "Password reset successfully", null));
+    }
+
+    public record BrowserRegistration(
+            @NotBlank @Size(max = 80) String firstName,
+            @NotBlank @Size(max = 80) String lastName,
+            @NotBlank @Size(min = 8, max = 72) String password
+    ) {}
 
     @PostMapping("/public/register")
     public ResponseEntity<ApiResponse<UserResponse>> register(@Valid @RequestBody UserCreateRequest request) {
