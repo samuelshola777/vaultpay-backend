@@ -87,10 +87,6 @@ public class SecurityConfig {
                         .requestMatchers("/actuator/**")
                         .hasAnyRole("ADMIN", "SUPER_ADMIN")
 
-                        .requestMatchers("/api/v1/payments/private/**", "/api/v1/withdrawals/**",
-                                "/api/v1/beneficiaries/**", "/api/v1/transfers/**")
-                        .hasAnyRole("USER", "ADMIN", "SUPER_ADMIN")
-
                         // Everything else requires authentication.
                         .anyRequest()
                         .authenticated()

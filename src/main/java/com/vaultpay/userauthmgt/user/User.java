@@ -40,10 +40,6 @@ public class User extends BaseEntity {
     @Column(nullable = false)
     private String password;
 
-    // Only set on accounts created through browser-owned signup.
-    @Column(length = 60)
-    private String browserOwnerHash;
-
     @Column(length = 30)
     private String phoneNumber;
 

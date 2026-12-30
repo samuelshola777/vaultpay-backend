@@ -94,6 +94,26 @@ class UserServiceTest {
     }
 
     @Test
+    void returnsTheStoredSignupCodeForTheNewAccountWithoutEmailDelivery() {
+        when(userRepository.save(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(passwordEncoder.encode(anyString())).thenReturn("hash");
+        var request = new UserCreateRequest(
+                "New", "User", "New.User@example.com", "StrongPassword1!", null);
+
+        var signup = service.registerWithCode(request);
+
+        assertThat(signup.email()).isEqualTo("new.user@example.com");
+        assertThat(signup.otp()).matches("[0-9]{6}");
+        verify(passwordEncoder).encode(signup.otp());
+        ArgumentCaptor<UserOtp> stored = ArgumentCaptor.forClass(UserOtp.class);
+        verify(userOtpRepository).save(stored.capture());
+        assertThat(stored.getValue().getType()).isEqualTo(UserOtpType.EMAIL_VERIFICATION);
+        assertThat(stored.getValue().getCodeHash()).isEqualTo("hash");
+        assertThat(stored.getValue().getUser().getRole()).isEqualTo(UserRole.USER);
+        verifyNoInteractions(emailSenderService);
+    }
+
+    @Test
     void loginReturnsVerificationRequiredForCorrectPasswordAndUnverifiedEmail() {
         User user = User.builder()
                 .email("samuel@example.com").password("hash")
