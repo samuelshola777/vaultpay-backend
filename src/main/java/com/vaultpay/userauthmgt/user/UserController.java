@@ -12,6 +12,7 @@ import com.vaultpay.userauthmgt.user.response.UserResponse;
 import com.vaultpay.userauthmgt.userotp.UserOtpType;
 import com.vaultpay.utils.ApiResponse;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
@@ -38,9 +39,10 @@ public class UserController {
     public ResponseEntity<ApiResponse<UserService.BrowserCode>> registerBrowser(
             @Valid @RequestBody BrowserRegistration request
     ) {
-        var signup = userService.registerBrowserAccount(request.firstName(), request.lastName(), request.password());
+        var signup = userService.registerBrowserAccount(
+                request.firstName(), request.lastName(), request.email(), request.password());
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
-                .header(BROWSER_OWNER, signup.email() + ":" + signup.owner())
+                .header(BROWSER_OWNER, signup.owner())
                 .body(new ApiResponse<>(true, "Account created",
                         new UserService.BrowserCode(signup.email(), signup.otp())));
     }
@@ -54,9 +56,12 @@ public class UserController {
 
     @PostMapping("/public/browser/forgot-password")
     public ResponseEntity<ApiResponse<UserService.BrowserCode>> forgotBrowserPassword(
-            @RequestHeader(value = BROWSER_OWNER, required = false) String owner
+            @RequestHeader(value = BROWSER_OWNER, required = false) String owner,
+            @Valid @RequestBody(required = false) UserForgotPasswordRequest request
     ) {
-        return browserCode(owner, UserOtpType.PASSWORD_RESET);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new ApiResponse<>(true, "Code requested",
+                        userService.issueBrowserResetCode(owner, request == null ? null : request.email())));
     }
 
     private ResponseEntity<ApiResponse<UserService.BrowserCode>> browserCode(String owner, UserOtpType type) {
@@ -85,6 +90,7 @@ public class UserController {
     public record BrowserRegistration(
             @NotBlank @Size(max = 80) String firstName,
             @NotBlank @Size(max = 80) String lastName,
+            @NotBlank @Email @Size(max = 190) String email,
             @NotBlank @Size(min = 8, max = 72) String password
     ) {}
 

@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 import io.jsonwebtoken.JwtException;
 
@@ -238,19 +239,26 @@ public class UserService {
     }
 
     @Transactional
-    public BrowserSignup registerBrowserAccount(String firstName, String lastName, String password) {
+    public BrowserSignup registerBrowserAccount(String firstName, String lastName, String email, String password) {
         validateBrowserPassword(password);
+        String normalizedEmail = normalizeEmail(email);
+        if (normalizedEmail.endsWith(BROWSER_ACCOUNT_DOMAIN)) {
+            throw new InvalidInputException("This email domain is reserved");
+        }
+        if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
+            throw new InvalidOperationException("An account already exists with this email");
+        }
         byte[] randomBytes = new byte[32];
         SECURE_RANDOM.nextBytes(randomBytes);
         String owner = Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
         User user = userRepository.save(User.builder()
                 .firstName(clean(firstName)).lastName(clean(lastName))
-                .email(UUID.randomUUID() + BROWSER_ACCOUNT_DOMAIN)
+                .email(normalizedEmail)
                 .password(passwordEncoder.encode(password))
                 .browserOwnerHash(passwordEncoder.encode(owner)).build());
         String code = createVerificationOtp(user);
         activityLogService.log(user.getId(), ActivityAction.REGISTERED, "USER", "Browser account registered");
-        return new BrowserSignup(user.getEmail(), code, owner);
+        return new BrowserSignup(user.getEmail(), code, user.getId() + ":" + owner);
     }
 
     @Transactional
@@ -260,6 +268,18 @@ public class UserService {
             throw new InvalidOperationException("Email is already verified");
         }
         return new BrowserCode(user.getEmail(), createOtp(user, type));
+    }
+
+    @Transactional
+    public BrowserCode issueBrowserResetCode(String ownership, String email) {
+        if (email == null) {
+            return issueBrowserCode(ownership, UserOtpType.PASSWORD_RESET);
+        }
+        String normalizedEmail = normalizeEmail(email);
+        return findOwnedBrowserAccount(ownership)
+                .filter(user -> user.getEmail().equals(normalizedEmail))
+                .map(user -> new BrowserCode(user.getEmail(), createOtp(user, UserOtpType.PASSWORD_RESET)))
+                .orElse(null);
     }
 
     @Transactional
@@ -284,16 +304,25 @@ public class UserService {
     }
 
     private User browserAccount(String ownership) {
-        if (ownership == null || !ownership.matches("[a-f0-9-]{36}@vaultpay\\.invalid:[A-Za-z0-9_-]{43}")) {
-            throw new InvalidInputException("Open this page in the browser where you signed up");
+        return findOwnedBrowserAccount(ownership)
+                .orElseThrow(() -> new InvalidInputException("Open this page in the browser where you signed up"));
+    }
+
+    private Optional<User> findOwnedBrowserAccount(String ownership) {
+        if (ownership == null || !ownership.matches(
+                "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:@vaultpay\\.invalid)?:[A-Za-z0-9_-]{43}")) {
+            return Optional.empty();
         }
         String[] parts = ownership.split(":", 2);
-        return userRepository.findBrowserAccountForUpdate(parts[0])
+        // Older browser cookies identify the account by its generated email.
+        Optional<User> account = parts[0].endsWith(BROWSER_ACCOUNT_DOMAIN)
+                ? userRepository.findBrowserAccountForUpdate(parts[0])
+                : userRepository.findBrowserAccountByIdForUpdate(UUID.fromString(parts[0]));
+        return account
                 .filter(user -> user.getRole() == UserRole.USER)
                 .filter(user -> user.getStatus() == UserStatus.ACTIVE
                         || user.getStatus() == UserStatus.PENDING_VERIFICATION)
-                .filter(user -> passwordEncoder.matches(parts[1], user.getBrowserOwnerHash()))
-                .orElseThrow(() -> new InvalidInputException("Open this page in the browser where you signed up"));
+                .filter(user -> passwordEncoder.matches(parts[1], user.getBrowserOwnerHash()));
     }
 
     private void requireMatchingEmail(User account, String email) {

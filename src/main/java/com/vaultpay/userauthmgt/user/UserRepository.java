@@ -18,6 +18,10 @@ public interface UserRepository extends JpaRepository<User, UUID> {
     @Query("select u from User u where u.email = :email and u.browserOwnerHash is not null")
     Optional<User> findBrowserAccountForUpdate(String email);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from User u where u.id = :id and u.browserOwnerHash is not null")
+    Optional<User> findBrowserAccountByIdForUpdate(UUID id);
+
     boolean existsByEmailIgnoreCase(String email);
 
     long countByStatus(UserStatus status);
